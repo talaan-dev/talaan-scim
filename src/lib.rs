@@ -1,0 +1,435 @@
+//! SCIM 2.0 (RFC 7643/7644) over HTTP for Talaan: Users and Groups.
+//! Authentication: `Authorization: Bearer <api token>` or `Basic` with a directory login.
+
+// Handlers return axum's Response as the error: it is what they send anyway.
+#![allow(clippy::result_large_err)]
+
+pub mod mapping;
+
+use axum::{
+    Router,
+    body::Bytes,
+    extract::{Path, Query, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::get,
+};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::Arc;
+use talaan_core::{DirError, Directory, Entry, Filter, Modification, Principal, Scope, domain::dn};
+
+type Dir = Arc<Directory>;
+type Q = Query<HashMap<String, String>>;
+
+/// Routes under `/scim/v2`.
+pub fn router(dir: Dir) -> Router {
+    Router::new()
+        .route(
+            "/scim/v2/ServiceProviderConfig",
+            get(service_provider_config),
+        )
+        .route("/scim/v2/ResourceTypes", get(resource_types))
+        .route("/scim/v2/Users", get(list_users).post(create_user))
+        .route(
+            "/scim/v2/Users/{id}",
+            get(get_user).put(replace_user).delete(delete_user),
+        )
+        .route("/scim/v2/Groups", get(list_groups).post(create_group))
+        .route(
+            "/scim/v2/Groups/{id}",
+            get(get_group).put(replace_group).delete(delete_group),
+        )
+        .with_state(dir)
+}
+
+// ---------- plumbing ----------
+
+/// RFC 7644 §3.12 error body.
+fn err(status: StatusCode, detail: &str, scim_type: Option<&str>) -> Response {
+    let mut body = json!({ "schemas": [mapping::ERROR_SCHEMA], "status": status.as_u16().to_string(), "detail": detail });
+    if let Some(t) = scim_type {
+        body["scimType"] = json!(t);
+    }
+    scim_json(status, body)
+}
+
+fn scim_json(status: StatusCode, body: Value) -> Response {
+    (
+        status,
+        [(header::CONTENT_TYPE, "application/scim+json")],
+        body.to_string(),
+    )
+        .into_response()
+}
+
+fn dir_err(e: DirError) -> Response {
+    let (status, t) = match &e {
+        DirError::NoSuchObject => (StatusCode::NOT_FOUND, None),
+        DirError::AlreadyExists => (StatusCode::CONFLICT, Some("uniqueness")),
+        DirError::NotAllowedOnNonLeaf => (StatusCode::CONFLICT, None),
+        DirError::InsufficientAccess => (StatusCode::FORBIDDEN, None),
+        DirError::InvalidCredentials => {
+            let mut r = err(StatusCode::UNAUTHORIZED, "invalid credentials", None);
+            r.headers_mut().insert(
+                header::WWW_AUTHENTICATE,
+                HeaderValue::from_static("Bearer, Basic realm=\"talaan\""),
+            );
+            return r;
+        }
+        DirError::InvalidDn
+        | DirError::ObjectClassViolation(_)
+        | DirError::AttributeError(_)
+        | DirError::Unwilling(_) => (StatusCode::BAD_REQUEST, Some("invalidValue")),
+        DirError::Internal(m) => {
+            tracing::error!(error = %m, "internal error");
+            return err(StatusCode::INTERNAL_SERVER_ERROR, "internal error", None);
+        }
+    };
+    err(status, &e.to_string(), t)
+}
+
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, DirError> + Send + 'static,
+) -> Result<T, Response> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .unwrap_or_else(|e| Err(DirError::Internal(e.to_string())))
+        .map_err(dir_err)
+}
+
+/// Authenticate, then run `f` off the async threads.
+async fn authed<T: Send + 'static>(
+    d: &Dir,
+    h: &HeaderMap,
+    f: impl FnOnce(&Directory, Principal) -> Result<T, DirError> + Send + 'static,
+) -> Result<T, Response> {
+    let auth = h
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let d = d.clone();
+    blocking(move || {
+        let who = d.authenticate_http(&auth)?;
+        f(&d, who)
+    })
+    .await
+}
+
+fn parse_json(body: &Bytes) -> Result<Value, Response> {
+    serde_json::from_slice(body).map_err(|e| {
+        err(
+            StatusCode::BAD_REQUEST,
+            &format!("invalid JSON: {e}"),
+            Some("invalidSyntax"),
+        )
+    })
+}
+
+fn reply(r: Result<Value, Response>, status: StatusCode) -> Response {
+    match r {
+        Ok(v) if status == StatusCode::CREATED => {
+            let loc = v["meta"]["location"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            let mut r = scim_json(status, v);
+            if let Ok(l) = HeaderValue::from_str(&loc) {
+                r.headers_mut().insert(header::LOCATION, l);
+            }
+            r
+        }
+        Ok(v) => scim_json(status, v),
+        Err(r) => r,
+    }
+}
+
+// ---------- discovery ----------
+
+async fn service_provider_config() -> Response {
+    scim_json(
+        StatusCode::OK,
+        json!({
+            "schemas": ["urn:ietf:params:scim:schemas:core:2.0:ServiceProviderConfig"],
+            "patch": { "supported": false },
+            "bulk": { "supported": false, "maxOperations": 0, "maxPayloadSize": 0 },
+            "filter": { "supported": true, "maxResults": 200 },
+            "changePassword": { "supported": true },
+            "sort": { "supported": false },
+            "etag": { "supported": false },
+            "authenticationSchemes": [
+                { "type": "oauthbearertoken", "name": "Bearer token", "description": "The api_token setting", "primary": true },
+                { "type": "httpbasic", "name": "HTTP Basic", "description": "A directory login" },
+            ],
+        }),
+    )
+}
+
+async fn resource_types() -> Response {
+    let rt = |name: &str, ep: &str, schema: &str| {
+        json!({ "schemas": ["urn:ietf:params:scim:schemas:core:2.0:ResourceType"], "id": name, "name": name,
+                "endpoint": ep, "schema": schema })
+    };
+    scim_json(
+        StatusCode::OK,
+        json!({ "schemas": [mapping::LIST_SCHEMA], "totalResults": 2, "startIndex": 1, "itemsPerPage": 2,
+                "Resources": [rt("User", "/Users", mapping::USER_SCHEMA), rt("Group", "/Groups", mapping::GROUP_SCHEMA)] }),
+    )
+}
+
+// ---------- resources ----------
+
+#[derive(Clone, Copy)]
+enum Kind {
+    User,
+    Group,
+}
+
+impl Kind {
+    fn ou(self) -> &'static str {
+        match self {
+            Kind::User => "people",
+            Kind::Group => "groups",
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            Kind::User => "User",
+            Kind::Group => "Group",
+        }
+    }
+}
+
+fn container(d: &Directory, k: Kind) -> String {
+    format!("ou={},{}", k.ou(), d.suffix())
+}
+
+fn all_attrs() -> Vec<String> {
+    vec!["*".into(), "+".into()]
+}
+
+fn find(d: &Directory, who: &Principal, k: Kind, id: &str) -> Result<Entry, DirError> {
+    d.search(
+        who,
+        &container(d, k),
+        Scope::One,
+        &Filter::Equal("entryUUID".into(), id.into()),
+        &all_attrs(),
+        None,
+    )?
+    .into_iter()
+    .next()
+    .ok_or(DirError::NoSuchObject)
+}
+
+fn people_by_dn(d: &Directory, who: &Principal) -> Result<HashMap<String, Entry>, DirError> {
+    let all = d.search(
+        who,
+        &container(d, Kind::User),
+        Scope::One,
+        &Filter::Present("objectClass".into()),
+        &all_attrs(),
+        None,
+    )?;
+    Ok(all
+        .into_iter()
+        .map(|e| (dn::normalize(&e.dn).unwrap_or_default(), e))
+        .collect())
+}
+
+fn render(d: &Directory, who: &Principal, k: Kind, e: &Entry) -> Result<Value, DirError> {
+    Ok(match k {
+        Kind::User => mapping::user_to_scim(e),
+        Kind::Group => mapping::group_to_scim(e, &people_by_dn(d, who)?),
+    })
+}
+
+fn member_dns(d: &Directory, who: &Principal, ids: &[String]) -> Result<Vec<String>, DirError> {
+    ids.iter()
+        .map(|id| match find(d, who, Kind::User, id) {
+            Ok(e) => Ok(e.dn),
+            Err(DirError::NoSuchObject) => {
+                Err(DirError::Unwilling(format!("member {id} not found")))
+            }
+            Err(e) => Err(e),
+        })
+        .collect()
+}
+
+fn committed(ev: talaan_core::DirectoryEvent) -> Entry {
+    ev.entry.unwrap_or_else(|| Entry::new("")).redacted()
+}
+
+async fn list(d: Dir, h: HeaderMap, q: HashMap<String, String>, k: Kind) -> Response {
+    let filter = match q.get("filter") {
+        Some(f) => match mapping::parse_filter(f, k.name()) {
+            Ok(f) => f,
+            Err(m) => return err(StatusCode::BAD_REQUEST, &m, Some("invalidFilter")),
+        },
+        None => Filter::Present("objectClass".into()),
+    };
+    let start = q
+        .get("startIndex")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(1)
+        .max(1);
+    let count = q
+        .get("count")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(100)
+        .min(200);
+    let r = authed(&d, &h, move |d, who| {
+        let found = d.search(&who, &container(d, k), Scope::One, &filter, &all_attrs(), None)?;
+        let page = found.iter().skip(start - 1).take(count).map(|e| render(d, &who, k, e)).collect::<Result<Vec<_>, _>>()?;
+        Ok(json!({ "schemas": [mapping::LIST_SCHEMA], "totalResults": found.len(), "startIndex": start,
+                   "itemsPerPage": page.len(), "Resources": page }))
+    })
+    .await;
+    reply(r, StatusCode::OK)
+}
+
+async fn list_users(State(d): State<Dir>, h: HeaderMap, Query(q): Q) -> Response {
+    list(d, h, q, Kind::User).await
+}
+async fn list_groups(State(d): State<Dir>, h: HeaderMap, Query(q): Q) -> Response {
+    list(d, h, q, Kind::Group).await
+}
+
+async fn fetch(d: Dir, h: HeaderMap, id: String, k: Kind) -> Response {
+    reply(
+        authed(&d, &h, move |d, who| {
+            render(d, &who, k, &find(d, &who, k, &id)?)
+        })
+        .await,
+        StatusCode::OK,
+    )
+}
+async fn get_user(State(d): State<Dir>, h: HeaderMap, Path(id): Path<String>) -> Response {
+    fetch(d, h, id, Kind::User).await
+}
+async fn get_group(State(d): State<Dir>, h: HeaderMap, Path(id): Path<String>) -> Response {
+    fetch(d, h, id, Kind::Group).await
+}
+
+async fn remove(d: Dir, h: HeaderMap, id: String, k: Kind) -> Response {
+    match authed(&d, &h, move |d, who| {
+        d.delete(&who, &find(d, &who, k, &id)?.dn)
+    })
+    .await
+    {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(r) => r,
+    }
+}
+async fn delete_user(State(d): State<Dir>, h: HeaderMap, Path(id): Path<String>) -> Response {
+    remove(d, h, id, Kind::User).await
+}
+async fn delete_group(State(d): State<Dir>, h: HeaderMap, Path(id): Path<String>) -> Response {
+    remove(d, h, id, Kind::Group).await
+}
+
+async fn create_user(State(d): State<Dir>, h: HeaderMap, body: Bytes) -> Response {
+    let v = match parse_json(&body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let r = authed(&d, &h, move |d, who| {
+        let e = mapping::user_entry(&v, d.suffix()).map_err(DirError::Unwilling)?;
+        Ok(mapping::user_to_scim(&committed(d.add(&who, e)?)))
+    })
+    .await;
+    reply(r, StatusCode::CREATED)
+}
+
+async fn replace_user(
+    State(d): State<Dir>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let v = match parse_json(&body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let r = authed(&d, &h, move |d, who| {
+        let cur = find(d, &who, Kind::User, &id)?;
+        let (user, attrs) = mapping::user_attrs(&v).map_err(DirError::Unwilling)?;
+        if !cur
+            .first("uid")
+            .is_some_and(|u| u.eq_ignore_ascii_case(&user))
+        {
+            return Err(DirError::Unwilling(
+                "changing userName is not supported yet".into(),
+            ));
+        }
+        let mods: Vec<Modification> = attrs
+            .into_iter()
+            .filter(|(k, _)| *k != "uid")
+            .map(|(k, vals)| Modification::Replace(k.into(), vals))
+            .collect();
+        Ok(mapping::user_to_scim(&committed(
+            d.modify(&who, &cur.dn, &mods)?,
+        )))
+    })
+    .await;
+    reply(r, StatusCode::OK)
+}
+
+async fn create_group(State(d): State<Dir>, h: HeaderMap, body: Bytes) -> Response {
+    let v = match parse_json(&body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let r = authed(&d, &h, move |d, who| {
+        let (name, ids) = mapping::group_parts(&v).map_err(DirError::Unwilling)?;
+        let mut e = Entry::new(format!(
+            "cn={},{}",
+            dn::escape_value(&name),
+            container(d, Kind::Group)
+        ))
+        .with("objectClass", &["top", "groupOfNames"])
+        .with("cn", &[&name]);
+        e.set("member", member_dns(d, &who, &ids)?);
+        render(d, &who, Kind::Group, &committed(d.add(&who, e)?))
+    })
+    .await;
+    reply(r, StatusCode::CREATED)
+}
+
+async fn replace_group(
+    State(d): State<Dir>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let v = match parse_json(&body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let r = authed(&d, &h, move |d, who| {
+        let cur = find(d, &who, Kind::Group, &id)?;
+        let (name, ids) = mapping::group_parts(&v).map_err(DirError::Unwilling)?;
+        if !cur
+            .first("cn")
+            .is_some_and(|c| c.eq_ignore_ascii_case(&name))
+        {
+            return Err(DirError::Unwilling(
+                "renaming a group is not supported yet".into(),
+            ));
+        }
+        let members = member_dns(d, &who, &ids)?;
+        render(
+            d,
+            &who,
+            Kind::Group,
+            &committed(d.modify(
+                &who,
+                &cur.dn,
+                &[Modification::Replace("member".into(), members)],
+            )?),
+        )
+    })
+    .await;
+    reply(r, StatusCode::OK)
+}
