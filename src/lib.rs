@@ -5,19 +5,22 @@
 #![allow(clippy::result_large_err)]
 
 pub mod mapping;
+pub mod patch;
 
 use axum::{
     Router,
     body::Bytes,
     extract::{Path, Query, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::get,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
-use talaan_core::{DirError, Directory, Entry, Filter, Modification, Principal, Scope, domain::dn};
+use talaan_core::{
+    Client, DirError, Directory, Entry, Filter, Modification, Principal, Scope, domain::dn,
+};
 
 type Dir = Arc<Directory>;
 type Q = Query<HashMap<String, String>>;
@@ -33,12 +36,18 @@ pub fn router(dir: Dir) -> Router {
         .route("/scim/v2/Users", get(list_users).post(create_user))
         .route(
             "/scim/v2/Users/{id}",
-            get(get_user).put(replace_user).delete(delete_user),
+            get(get_user)
+                .put(replace_user)
+                .patch(patch_user)
+                .delete(delete_user),
         )
         .route("/scim/v2/Groups", get(list_groups).post(create_group))
         .route(
             "/scim/v2/Groups/{id}",
-            get(get_group).put(replace_group).delete(delete_group),
+            get(get_group)
+                .put(replace_group)
+                .patch(patch_group)
+                .delete(delete_group),
         )
         .with_state(dir)
 }
@@ -81,6 +90,14 @@ fn dir_err(e: DirError) -> Response {
         | DirError::ObjectClassViolation(_)
         | DirError::AttributeError(_)
         | DirError::Unwilling(_) => (StatusCode::BAD_REQUEST, Some("invalidValue")),
+        DirError::Throttled { retry_ms, .. } => {
+            let mut r = err(StatusCode::TOO_MANY_REQUESTS, &e.to_string(), None);
+            if let Ok(v) = HeaderValue::from_str(&retry_ms.div_ceil(1000).to_string()) {
+                r.headers_mut().insert(header::RETRY_AFTER, v);
+            }
+            return r;
+        }
+        DirError::Referral(_) => (StatusCode::SERVICE_UNAVAILABLE, None),
         DirError::Internal(m) => {
             tracing::error!(error = %m, "internal error");
             return err(StatusCode::INTERNAL_SERVER_ERROR, "internal error", None);
@@ -101,20 +118,47 @@ async fn blocking<T: Send + 'static>(
 /// Authenticate, then run `f` off the async threads.
 async fn authed<T: Send + 'static>(
     d: &Dir,
-    h: &HeaderMap,
+    caller: Caller,
     f: impl FnOnce(&Directory, Principal) -> Result<T, DirError> + Send + 'static,
 ) -> Result<T, Response> {
-    let auth = h
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
     let d = d.clone();
     blocking(move || {
-        let who = d.authenticate_http(&auth)?;
+        d.throttle(&caller.client)?;
+        let who = d.authenticate_http(&caller.client, &caller.auth)?;
         f(&d, who)
     })
     .await
+}
+
+/// Who is calling: the `Authorization` header and the client address. The server's
+/// middleware puts `Client` in the request extensions; it is never read from a header.
+#[derive(Clone)]
+pub struct Caller {
+    pub client: Client,
+    pub auth: String,
+}
+
+impl<S: Send + Sync> axum::extract::FromRequestParts<S> for Caller {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _: &S,
+    ) -> Result<Self, Self::Rejection> {
+        Ok(Caller {
+            client: parts
+                .extensions
+                .get::<Client>()
+                .copied()
+                .unwrap_or_default(),
+            auth: parts
+                .headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string(),
+        })
+    }
 }
 
 fn parse_json(body: &Bytes) -> Result<Value, Response> {
@@ -152,7 +196,7 @@ async fn service_provider_config() -> Response {
         StatusCode::OK,
         json!({
             "schemas": ["urn:ietf:params:scim:schemas:core:2.0:ServiceProviderConfig"],
-            "patch": { "supported": false },
+            "patch": { "supported": true },
             "bulk": { "supported": false, "maxOperations": 0, "maxPayloadSize": 0 },
             "filter": { "supported": true, "maxResults": 200 },
             "changePassword": { "supported": true },
@@ -261,7 +305,7 @@ fn committed(ev: talaan_core::DirectoryEvent) -> Entry {
     ev.entry.unwrap_or_else(|| Entry::new("")).redacted()
 }
 
-async fn list(d: Dir, h: HeaderMap, q: HashMap<String, String>, k: Kind) -> Response {
+async fn list(d: Dir, caller: Caller, q: HashMap<String, String>, k: Kind) -> Response {
     let filter = match q.get("filter") {
         Some(f) => match mapping::parse_filter(f, k.name()) {
             Ok(f) => f,
@@ -279,7 +323,7 @@ async fn list(d: Dir, h: HeaderMap, q: HashMap<String, String>, k: Kind) -> Resp
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(100)
         .min(200);
-    let r = authed(&d, &h, move |d, who| {
+    let r = authed(&d, caller, move |d, who| {
         let found = d.search(&who, &container(d, k), Scope::One, &filter, &all_attrs(), None)?;
         let page = found.iter().skip(start - 1).take(count).map(|e| render(d, &who, k, e)).collect::<Result<Vec<_>, _>>()?;
         Ok(json!({ "schemas": [mapping::LIST_SCHEMA], "totalResults": found.len(), "startIndex": start,
@@ -289,31 +333,31 @@ async fn list(d: Dir, h: HeaderMap, q: HashMap<String, String>, k: Kind) -> Resp
     reply(r, StatusCode::OK)
 }
 
-async fn list_users(State(d): State<Dir>, h: HeaderMap, Query(q): Q) -> Response {
-    list(d, h, q, Kind::User).await
+async fn list_users(State(d): State<Dir>, caller: Caller, Query(q): Q) -> Response {
+    list(d, caller, q, Kind::User).await
 }
-async fn list_groups(State(d): State<Dir>, h: HeaderMap, Query(q): Q) -> Response {
-    list(d, h, q, Kind::Group).await
+async fn list_groups(State(d): State<Dir>, caller: Caller, Query(q): Q) -> Response {
+    list(d, caller, q, Kind::Group).await
 }
 
-async fn fetch(d: Dir, h: HeaderMap, id: String, k: Kind) -> Response {
+async fn fetch(d: Dir, caller: Caller, id: String, k: Kind) -> Response {
     reply(
-        authed(&d, &h, move |d, who| {
+        authed(&d, caller, move |d, who| {
             render(d, &who, k, &find(d, &who, k, &id)?)
         })
         .await,
         StatusCode::OK,
     )
 }
-async fn get_user(State(d): State<Dir>, h: HeaderMap, Path(id): Path<String>) -> Response {
-    fetch(d, h, id, Kind::User).await
+async fn get_user(State(d): State<Dir>, caller: Caller, Path(id): Path<String>) -> Response {
+    fetch(d, caller, id, Kind::User).await
 }
-async fn get_group(State(d): State<Dir>, h: HeaderMap, Path(id): Path<String>) -> Response {
-    fetch(d, h, id, Kind::Group).await
+async fn get_group(State(d): State<Dir>, caller: Caller, Path(id): Path<String>) -> Response {
+    fetch(d, caller, id, Kind::Group).await
 }
 
-async fn remove(d: Dir, h: HeaderMap, id: String, k: Kind) -> Response {
-    match authed(&d, &h, move |d, who| {
+async fn remove(d: Dir, caller: Caller, id: String, k: Kind) -> Response {
+    match authed(&d, caller, move |d, who| {
         d.delete(&who, &find(d, &who, k, &id)?.dn)
     })
     .await
@@ -322,19 +366,19 @@ async fn remove(d: Dir, h: HeaderMap, id: String, k: Kind) -> Response {
         Err(r) => r,
     }
 }
-async fn delete_user(State(d): State<Dir>, h: HeaderMap, Path(id): Path<String>) -> Response {
-    remove(d, h, id, Kind::User).await
+async fn delete_user(State(d): State<Dir>, caller: Caller, Path(id): Path<String>) -> Response {
+    remove(d, caller, id, Kind::User).await
 }
-async fn delete_group(State(d): State<Dir>, h: HeaderMap, Path(id): Path<String>) -> Response {
-    remove(d, h, id, Kind::Group).await
+async fn delete_group(State(d): State<Dir>, caller: Caller, Path(id): Path<String>) -> Response {
+    remove(d, caller, id, Kind::Group).await
 }
 
-async fn create_user(State(d): State<Dir>, h: HeaderMap, body: Bytes) -> Response {
+async fn create_user(State(d): State<Dir>, caller: Caller, body: Bytes) -> Response {
     let v = match parse_json(&body) {
         Ok(v) => v,
         Err(r) => return r,
     };
-    let r = authed(&d, &h, move |d, who| {
+    let r = authed(&d, caller, move |d, who| {
         let e = mapping::user_entry(&v, d.suffix()).map_err(DirError::Unwilling)?;
         Ok(mapping::user_to_scim(&committed(d.add(&who, e)?)))
     })
@@ -344,7 +388,7 @@ async fn create_user(State(d): State<Dir>, h: HeaderMap, body: Bytes) -> Respons
 
 async fn replace_user(
     State(d): State<Dir>,
-    h: HeaderMap,
+    caller: Caller,
     Path(id): Path<String>,
     body: Bytes,
 ) -> Response {
@@ -352,17 +396,9 @@ async fn replace_user(
         Ok(v) => v,
         Err(r) => return r,
     };
-    let r = authed(&d, &h, move |d, who| {
-        let cur = find(d, &who, Kind::User, &id)?;
+    let r = authed(&d, caller, move |d, who| {
         let (user, attrs) = mapping::user_attrs(&v).map_err(DirError::Unwilling)?;
-        if !cur
-            .first("uid")
-            .is_some_and(|u| u.eq_ignore_ascii_case(&user))
-        {
-            return Err(DirError::Unwilling(
-                "changing userName is not supported yet".into(),
-            ));
-        }
+        let cur = rename_user_if_needed(d, &who, &id, &user)?;
         let mods: Vec<Modification> = attrs
             .into_iter()
             .filter(|(k, _)| *k != "uid")
@@ -376,12 +412,12 @@ async fn replace_user(
     reply(r, StatusCode::OK)
 }
 
-async fn create_group(State(d): State<Dir>, h: HeaderMap, body: Bytes) -> Response {
+async fn create_group(State(d): State<Dir>, caller: Caller, body: Bytes) -> Response {
     let v = match parse_json(&body) {
         Ok(v) => v,
         Err(r) => return r,
     };
-    let r = authed(&d, &h, move |d, who| {
+    let r = authed(&d, caller, move |d, who| {
         let (name, ids) = mapping::group_parts(&v).map_err(DirError::Unwilling)?;
         let mut e = Entry::new(format!(
             "cn={},{}",
@@ -399,7 +435,7 @@ async fn create_group(State(d): State<Dir>, h: HeaderMap, body: Bytes) -> Respon
 
 async fn replace_group(
     State(d): State<Dir>,
-    h: HeaderMap,
+    caller: Caller,
     Path(id): Path<String>,
     body: Bytes,
 ) -> Response {
@@ -407,17 +443,9 @@ async fn replace_group(
         Ok(v) => v,
         Err(r) => return r,
     };
-    let r = authed(&d, &h, move |d, who| {
-        let cur = find(d, &who, Kind::Group, &id)?;
+    let r = authed(&d, caller, move |d, who| {
         let (name, ids) = mapping::group_parts(&v).map_err(DirError::Unwilling)?;
-        if !cur
-            .first("cn")
-            .is_some_and(|c| c.eq_ignore_ascii_case(&name))
-        {
-            return Err(DirError::Unwilling(
-                "renaming a group is not supported yet".into(),
-            ));
-        }
+        let cur = rename_group_if_needed(d, &who, &id, &name)?;
         let members = member_dns(d, &who, &ids)?;
         render(
             d,
@@ -429,6 +457,144 @@ async fn replace_group(
                 &[Modification::Replace("member".into(), members)],
             )?),
         )
+    })
+    .await;
+    reply(r, StatusCode::OK)
+}
+
+/// SCIM ids are entryUUIDs, which survive renames: rename the entry when userName changes.
+fn rename_user_if_needed(
+    d: &Directory,
+    who: &Principal,
+    id: &str,
+    user: &str,
+) -> Result<Entry, DirError> {
+    let cur = find(d, who, Kind::User, id)?;
+    if cur
+        .first("uid")
+        .is_some_and(|u| u.eq_ignore_ascii_case(user))
+    {
+        return Ok(cur);
+    }
+    d.rename(
+        who,
+        &cur.dn,
+        &format!("uid={}", dn::escape_value(user)),
+        true,
+        None,
+    )?;
+    find(d, who, Kind::User, id)
+}
+
+fn rename_group_if_needed(
+    d: &Directory,
+    who: &Principal,
+    id: &str,
+    name: &str,
+) -> Result<Entry, DirError> {
+    let cur = find(d, who, Kind::Group, id)?;
+    if cur
+        .first("cn")
+        .is_some_and(|c| c.eq_ignore_ascii_case(name))
+    {
+        return Ok(cur);
+    }
+    d.rename(
+        who,
+        &cur.dn,
+        &format!("cn={}", dn::escape_value(name)),
+        true,
+        None,
+    )?;
+    find(d, who, Kind::Group, id)
+}
+
+async fn patch_user(
+    State(d): State<Dir>,
+    caller: Caller,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let v = match parse_json(&body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let change = match patch::parse_ops(&v).and_then(|o| patch::user_changes(&o)) {
+        Ok(c) => c,
+        Err(m) => return err(StatusCode::BAD_REQUEST, &m, Some("invalidPath")),
+    };
+    let r = authed(&d, caller, move |d, who| {
+        let cur = match &change.new_user_name {
+            Some(n) => rename_user_if_needed(d, &who, &id, n)?,
+            None => find(d, &who, Kind::User, &id)?,
+        };
+        if !change.mods.is_empty() {
+            d.modify(&who, &cur.dn, &change.mods)?;
+        }
+        Ok(mapping::user_to_scim(&find(d, &who, Kind::User, &id)?))
+    })
+    .await;
+    reply(r, StatusCode::OK)
+}
+
+async fn patch_group(
+    State(d): State<Dir>,
+    caller: Caller,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let v = match parse_json(&body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let change = match patch::parse_ops(&v).and_then(|o| patch::group_changes(&o)) {
+        Ok(c) => c,
+        Err(m) => return err(StatusCode::BAD_REQUEST, &m, Some("invalidPath")),
+    };
+    let r = authed(&d, caller, move |d, who| {
+        let cur = match &change.new_name {
+            Some(n) => rename_group_if_needed(d, &who, &id, n)?,
+            None => find(d, &who, Kind::Group, &id)?,
+        };
+        let has = |m: &str| {
+            cur.get("member")
+                .unwrap_or(&[])
+                .iter()
+                .any(|x| dn::normalize(x).ok() == dn::normalize(m).ok())
+        };
+        let mut mods = vec![];
+        if let Some(ids) = &change.replace_ids {
+            mods.push(Modification::Replace(
+                "member".into(),
+                member_dns(d, &who, ids)?,
+            ));
+        }
+        if change.remove_all {
+            mods.push(Modification::Replace("member".into(), vec![]));
+        }
+        // Adding a member twice or removing a non-member is not an error for providers.
+        let add: Vec<String> = member_dns(d, &who, &change.add_ids)?
+            .into_iter()
+            .filter(|m| !has(m))
+            .collect();
+        if !add.is_empty() {
+            mods.push(Modification::Add("member".into(), add));
+        }
+        let mut remove = vec![];
+        for rid in &change.remove_ids {
+            if let Ok(u) = find(d, &who, Kind::User, rid)
+                && has(&u.dn)
+            {
+                remove.push(u.dn);
+            }
+        }
+        if !remove.is_empty() {
+            mods.push(Modification::Delete("member".into(), remove));
+        }
+        if !mods.is_empty() {
+            d.modify(&who, &cur.dn, &mods)?;
+        }
+        render(d, &who, Kind::Group, &find(d, &who, Kind::Group, &id)?)
     })
     .await;
     reply(r, StatusCode::OK)

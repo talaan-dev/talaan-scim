@@ -52,6 +52,10 @@ pub fn user_to_scim(e: &Entry) -> Value {
         "id": e.first("entryUUID"),
         "userName": e.first("uid"),
         "displayName": e.first("cn"),
+        "active": e.get("pwdAccountLockedTime").is_none(),
+        "externalId": e.first("scimExternalId"),
+        "title": e.first("title"),
+        "phoneNumbers": e.get("telephoneNumber").unwrap_or(&[]).iter().map(|p| json!({ "value": p, "type": "work" })).collect::<Vec<_>>(),
         "name": { "givenName": e.first("givenName"), "familyName": e.first("sn") },
         "emails": emails,
         "meta": meta(e, "User", "Users"),
@@ -100,6 +104,25 @@ pub fn user_attrs(v: &Value) -> Result<UserAttrs, String> {
     ];
     if let Some(pw) = str_at(v, &["password"]) {
         attrs.push(("userPassword", vec![pw.to_string()]));
+    }
+    // active=false disables the login (OpenLDAP ppolicy's pwdAccountLockedTime).
+    let active = v
+        .get("active")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
+    attrs.push((
+        "pwdAccountLockedTime",
+        if active {
+            vec![]
+        } else {
+            vec![crate::patch::DISABLED.to_string()]
+        },
+    ));
+    if let Some(x) = str_at(v, &["externalId"]) {
+        attrs.push(("scimExternalId", vec![x.to_string()]));
+    }
+    if let Some(t) = str_at(v, &["title"]) {
+        attrs.push(("title", vec![t.to_string()]));
     }
     Ok((user, attrs))
 }

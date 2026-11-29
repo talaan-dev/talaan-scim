@@ -7,7 +7,7 @@ change history. Axum routes for SCIM 2.0 (RFC 7643/7644) Users and Groups on the
 
 ```toml
 [dependencies]
-talaan-scim = { git = "https://github.com/talaan-dev/talaan-scim", tag = "v0.1.1" }
+talaan-scim = { git = "https://github.com/talaan-dev/talaan-scim", tag = "v0.2.0" }
 ```
 
 License: Apache-2.0
