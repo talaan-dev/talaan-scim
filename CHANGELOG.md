@@ -4,6 +4,12 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - unreleased
+
+### Changed
+- `DirError::Unavailable` (a cluster without a leader) maps to 503.
+- Follow talaan-core 0.3.0; rust-version 1.90.
+
 ## [0.2.0] - 2026-11-29
 
 ### Changes

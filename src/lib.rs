@@ -97,7 +97,7 @@ fn dir_err(e: DirError) -> Response {
             }
             return r;
         }
-        DirError::Referral(_) => (StatusCode::SERVICE_UNAVAILABLE, None),
+        DirError::Referral(_) | DirError::Unavailable(_) => (StatusCode::SERVICE_UNAVAILABLE, None),
         DirError::Internal(m) => {
             tracing::error!(error = %m, "internal error");
             return err(StatusCode::INTERNAL_SERVER_ERROR, "internal error", None);
