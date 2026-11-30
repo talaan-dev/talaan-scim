@@ -4,6 +4,14 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased] (0.4.1)
+
+### Changed
+- Lists (`GET /Users`, `/Groups`) follow the server's search limits when they are on (talaan-core 0.4.4
+  `SearchLimits`, `max_paged_entries`; not for the admin or `[limits] exempt`): the list is built from the entries
+  found up to the limit, with `X-Talaan-Search-Limit: size` or `time` when it was cut. Group members are looked up
+  the same way.
+
 ## [0.4.0] - 2026-11-30
 
 ### Changed

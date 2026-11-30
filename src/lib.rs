@@ -19,7 +19,8 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
 use talaan_core::{
-    Client, DirError, Directory, Entry, Filter, Modification, Principal, Scope, domain::dn,
+    Client, DirError, Directory, Entry, Filter, Modification, Principal, Scope, SearchEnd,
+    domain::dn,
 };
 
 type Dir = Arc<Directory>;
@@ -268,13 +269,17 @@ fn find(d: &Directory, who: &Principal, k: Kind, id: &str) -> Result<Entry, DirE
 }
 
 fn people_by_dn(d: &Directory, who: &Principal) -> Result<HashMap<String, Entry>, DirError> {
-    let all = d.search(
+    // Paged, like a list: up to the server's paged limit (a member past it shows without its
+    // display name).
+    let (all, _, _) = d.search_bounded(
         who,
         &container(d, Kind::User),
         Scope::One,
         &Filter::Present("objectClass".into()),
         &all_attrs(),
         None,
+        false,
+        true,
     )?;
     Ok(all
         .into_iter()
@@ -323,14 +328,34 @@ async fn list(d: Dir, caller: Caller, q: HashMap<String, String>, k: Kind) -> Re
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(100)
         .min(200);
+    // The client pages with startIndex/count, so the search is a paged one: up to the server's
+    // paged limit in all (not for the admin or `[limits] exempt`). A cut result is still a
+    // normal list, and says so in `X-Talaan-Search-Limit`.
     let r = authed(&d, caller, move |d, who| {
-        let found = d.search(&who, &container(d, k), Scope::One, &filter, &all_attrs(), None)?;
+        let (found, _, end) = d.search_bounded(&who, &container(d, k), Scope::One, &filter, &all_attrs(), None, false, true)?;
         let page = found.iter().skip(start - 1).take(count).map(|e| render(d, &who, k, e)).collect::<Result<Vec<_>, _>>()?;
-        Ok(json!({ "schemas": [mapping::LIST_SCHEMA], "totalResults": found.len(), "startIndex": start,
-                   "itemsPerPage": page.len(), "Resources": page }))
+        Ok((json!({ "schemas": [mapping::LIST_SCHEMA], "totalResults": found.len(), "startIndex": start,
+                   "itemsPerPage": page.len(), "Resources": page }), end))
     })
     .await;
-    reply(r, StatusCode::OK)
+    match r {
+        Ok((v, end)) => search_limit_header(reply(Ok(v), StatusCode::OK), end),
+        Err(r) => r,
+    }
+}
+
+/// `X-Talaan-Search-Limit: size|time` on a result cut by the server's search limits.
+fn search_limit_header(mut r: Response, end: SearchEnd) -> Response {
+    let v = match end {
+        SearchEnd::Complete => return r,
+        SearchEnd::SizeLimit => "size",
+        SearchEnd::TimeLimit => "time",
+    };
+    r.headers_mut().insert(
+        axum::http::HeaderName::from_static("x-talaan-search-limit"),
+        HeaderValue::from_static(v),
+    );
+    r
 }
 
 async fn list_users(State(d): State<Dir>, caller: Caller, Query(q): Q) -> Response {
@@ -598,4 +623,22 @@ async fn patch_group(
     })
     .await;
     reply(r, StatusCode::OK)
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+
+    #[test]
+    fn a_cut_list_says_so_in_a_header() {
+        let h = |end| {
+            search_limit_header(scim_json(StatusCode::OK, json!({})), end)
+                .headers()
+                .get("x-talaan-search-limit")
+                .map(|v| v.to_str().unwrap().to_string())
+        };
+        assert_eq!(h(SearchEnd::Complete), None);
+        assert_eq!(h(SearchEnd::SizeLimit).as_deref(), Some("size"));
+        assert_eq!(h(SearchEnd::TimeLimit).as_deref(), Some("time"));
+    }
 }
