@@ -19,7 +19,8 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
 use talaan_core::{
-    Client, DirError, Directory, Entry, Filter, Modification, Principal, Scope, domain::dn,
+    Client, DirError, Directory, Entry, Filter, Modification, Principal, Scope, SearchEnd,
+    domain::dn,
 };
 
 type Dir = Arc<Directory>;
@@ -268,13 +269,17 @@ fn find(d: &Directory, who: &Principal, k: Kind, id: &str) -> Result<Entry, DirE
 }
 
 fn people_by_dn(d: &Directory, who: &Principal) -> Result<HashMap<String, Entry>, DirError> {
-    let all = d.search(
+    // Paged, like a list: up to the server's paged limit (a member past it shows without its
+    // display name).
+    let (all, _, _) = d.search_bounded(
         who,
         &container(d, Kind::User),
         Scope::One,
         &Filter::Present("objectClass".into()),
         &all_attrs(),
         None,
+        false,
+        true,
     )?;
     Ok(all
         .into_iter()
@@ -323,14 +328,47 @@ async fn list(d: Dir, caller: Caller, q: HashMap<String, String>, k: Kind) -> Re
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(100)
         .min(200);
+    // The client pages with startIndex/count, so the search is a paged one: up to the server's
+    // paged limit in all (not for the admin or `[limits] exempt`). A cut list is refused (RFC 7644
+    // §3.12 "tooMany"): provisioning clients page by totalResults, so a partial list would make
+    // them sync a partial directory without noticing.
     let r = authed(&d, caller, move |d, who| {
-        let found = d.search(&who, &container(d, k), Scope::One, &filter, &all_attrs(), None)?;
+        let (found, _, end) = d.search_bounded(&who, &container(d, k), Scope::One, &filter, &all_attrs(), None, false, true)?;
         let page = found.iter().skip(start - 1).take(count).map(|e| render(d, &who, k, e)).collect::<Result<Vec<_>, _>>()?;
-        Ok(json!({ "schemas": [mapping::LIST_SCHEMA], "totalResults": found.len(), "startIndex": start,
-                   "itemsPerPage": page.len(), "Resources": page }))
+        Ok((json!({ "schemas": [mapping::LIST_SCHEMA], "totalResults": found.len(), "startIndex": start,
+                   "itemsPerPage": page.len(), "Resources": page }), end))
     })
     .await;
-    reply(r, StatusCode::OK)
+    match r {
+        Ok((v, SearchEnd::Complete)) => reply(Ok(v), StatusCode::OK),
+        Ok((_, end)) => too_many(end),
+        Err(r) => r,
+    }
+}
+
+/// A list cut by the server's search limits: `400 tooMany` (RFC 7644 §3.12), with
+/// `X-Talaan-Search-Limit: size|time`.
+fn too_many(end: SearchEnd) -> Response {
+    let (what, v) = match end {
+        SearchEnd::TimeLimit => ("took longer than the server's search time limit", "time"),
+        _ => (
+            "matches more entries than the server's search limit",
+            "size",
+        ),
+    };
+    let mut r = err(
+        StatusCode::BAD_REQUEST,
+        &format!(
+            "the list {what}: narrow the filter, or ask an administrator to add this account to \
+             [limits] exempt"
+        ),
+        Some("tooMany"),
+    );
+    r.headers_mut().insert(
+        axum::http::HeaderName::from_static("x-talaan-search-limit"),
+        HeaderValue::from_static(v),
+    );
+    r
 }
 
 async fn list_users(State(d): State<Dir>, caller: Caller, Query(q): Q) -> Response {
@@ -598,4 +636,21 @@ async fn patch_group(
     })
     .await;
     reply(r, StatusCode::OK)
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+
+    #[test]
+    fn a_cut_list_is_too_many() {
+        for (end, v) in [
+            (SearchEnd::SizeLimit, "size"),
+            (SearchEnd::TimeLimit, "time"),
+        ] {
+            let r = too_many(end);
+            assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(r.headers()["x-talaan-search-limit"], v);
+        }
+    }
 }
