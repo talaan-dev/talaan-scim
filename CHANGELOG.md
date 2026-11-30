@@ -7,6 +7,7 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased] (0.4.1)
 
 ### Changed
+- talaan-core 0.4.4 from crates.io (was a git tag), like the server.
 - Lists (`GET /Users`, `/Groups`) follow the server's search limits when they are on (talaan-core 0.4.4
   `SearchLimits`, `max_paged_entries`; off by default in Talaan 0.5.x; not for the admin or `[limits] exempt`). A
   list the limit would cut is refused with `400` and `scimType: tooMany` (RFC 7644 §3.12), plus
