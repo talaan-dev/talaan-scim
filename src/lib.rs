@@ -329,8 +329,9 @@ async fn list(d: Dir, caller: Caller, q: HashMap<String, String>, k: Kind) -> Re
         .unwrap_or(100)
         .min(200);
     // The client pages with startIndex/count, so the search is a paged one: up to the server's
-    // paged limit in all (not for the admin or `[limits] exempt`). A cut result is still a
-    // normal list, and says so in `X-Talaan-Search-Limit`.
+    // paged limit in all (not for the admin or `[limits] exempt`). A cut list is refused (RFC 7644
+    // §3.12 "tooMany"): provisioning clients page by totalResults, so a partial list would make
+    // them sync a partial directory without noticing.
     let r = authed(&d, caller, move |d, who| {
         let (found, _, end) = d.search_bounded(&who, &container(d, k), Scope::One, &filter, &all_attrs(), None, false, true)?;
         let page = found.iter().skip(start - 1).take(count).map(|e| render(d, &who, k, e)).collect::<Result<Vec<_>, _>>()?;
@@ -339,18 +340,30 @@ async fn list(d: Dir, caller: Caller, q: HashMap<String, String>, k: Kind) -> Re
     })
     .await;
     match r {
-        Ok((v, end)) => search_limit_header(reply(Ok(v), StatusCode::OK), end),
+        Ok((v, SearchEnd::Complete)) => reply(Ok(v), StatusCode::OK),
+        Ok((_, end)) => too_many(end),
         Err(r) => r,
     }
 }
 
-/// `X-Talaan-Search-Limit: size|time` on a result cut by the server's search limits.
-fn search_limit_header(mut r: Response, end: SearchEnd) -> Response {
-    let v = match end {
-        SearchEnd::Complete => return r,
-        SearchEnd::SizeLimit => "size",
-        SearchEnd::TimeLimit => "time",
+/// A list cut by the server's search limits: `400 tooMany` (RFC 7644 §3.12), with
+/// `X-Talaan-Search-Limit: size|time`.
+fn too_many(end: SearchEnd) -> Response {
+    let (what, v) = match end {
+        SearchEnd::TimeLimit => ("took longer than the server's search time limit", "time"),
+        _ => (
+            "matches more entries than the server's search limit",
+            "size",
+        ),
     };
+    let mut r = err(
+        StatusCode::BAD_REQUEST,
+        &format!(
+            "the list {what}: narrow the filter, or ask an administrator to add this account to \
+             [limits] exempt"
+        ),
+        Some("tooMany"),
+    );
     r.headers_mut().insert(
         axum::http::HeaderName::from_static("x-talaan-search-limit"),
         HeaderValue::from_static(v),
@@ -630,15 +643,14 @@ mod limit_tests {
     use super::*;
 
     #[test]
-    fn a_cut_list_says_so_in_a_header() {
-        let h = |end| {
-            search_limit_header(scim_json(StatusCode::OK, json!({})), end)
-                .headers()
-                .get("x-talaan-search-limit")
-                .map(|v| v.to_str().unwrap().to_string())
-        };
-        assert_eq!(h(SearchEnd::Complete), None);
-        assert_eq!(h(SearchEnd::SizeLimit).as_deref(), Some("size"));
-        assert_eq!(h(SearchEnd::TimeLimit).as_deref(), Some("time"));
+    fn a_cut_list_is_too_many() {
+        for (end, v) in [
+            (SearchEnd::SizeLimit, "size"),
+            (SearchEnd::TimeLimit, "time"),
+        ] {
+            let r = too_many(end);
+            assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(r.headers()["x-talaan-search-limit"], v);
+        }
     }
 }

@@ -8,9 +8,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 - Lists (`GET /Users`, `/Groups`) follow the server's search limits when they are on (talaan-core 0.4.4
-  `SearchLimits`, `max_paged_entries`; not for the admin or `[limits] exempt`): the list is built from the entries
-  found up to the limit, with `X-Talaan-Search-Limit: size` or `time` when it was cut. Group members are looked up
-  the same way.
+  `SearchLimits`, `max_paged_entries`; off by default in Talaan 0.5.x; not for the admin or `[limits] exempt`). A
+  list the limit would cut is refused with `400` and `scimType: tooMany` (RFC 7644 §3.12), plus
+  `X-Talaan-Search-Limit: size` or `time`: provisioning clients page by `totalResults`, so a partial list would make
+  them sync a partial directory. Put sync accounts in `[limits] exempt`. Group members are looked up within the
+  limit (a member past it shows without its display name).
 
 ## [0.4.0] - 2026-11-30
 
